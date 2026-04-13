@@ -1,0 +1,15 @@
+# Docker Ignore файл
+
+.git
+.gitignore
+*.md
+*.txt
+.idea
+.vscode
+*.log
+prometheus-data
+grafana-data
+clickhouse-data
+*.http
+Dockerfile*
+docker-compose.yml

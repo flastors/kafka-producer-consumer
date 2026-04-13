@@ -1,0 +1,164 @@
+version: '3.8'
+
+services:
+  zookeeper:
+    image: confluentinc/cp-zookeeper:7.5.0
+    environment:
+      ZOOKEEPER_CLIENT_PORT: 2181
+      ZOOKEEPER_TICK_TIME: 2000
+    ports:
+      - "2181:2181"
+    networks:
+      - kafka-network
+
+  kafka:
+    image: confluentinc/cp-kafka:7.5.0
+    depends_on:
+      - zookeeper
+    ports:
+      - "9092:9092"
+      - "29092:29092"
+    environment:
+      KAFKA_BROKER_ID: 1
+      KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:29092,PLAINTEXT_HOST://kafka:9092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: 'true'
+    networks:
+      - kafka-network
+    healthcheck:
+      test: kafka-broker-api-versions --bootstrap-server localhost:9092
+      interval: 10s
+      timeout: 10s
+      retries: 5
+
+  kafka-init:
+    image: confluentinc/cp-kafka:7.5.0
+    depends_on:
+      kafka:
+        condition: service_healthy
+    entrypoint: /bin/bash
+    command: |
+      -c '
+      kafka-topics --bootstrap-server kafka:29092 --create --if-not-exists --topic page_views --partitions 3 --replication-factor 1
+      kafka-topics --bootstrap-server kafka:29092 --create --if-not-exists --topic page_views_dlq --partitions 1 --replication-factor 1
+      '
+    networks:
+      - kafka-network
+
+  clickhouse:
+    image: clickhouse/clickhouse-server:latest
+    ports:
+      - "8123:8123"
+      - "9000:9000"
+    environment:
+      CLICKHOUSE_DB: "default"
+      CLICKHOUSE_USER: "default"
+      CLICKHOUSE_PASSWORD: "secret"
+    volumes:
+      - ./db/clickhouse/schema.sql:/docker-entrypoint-initdb.d/schema.sql
+      - clickhouse-data:/var/lib/clickhouse
+    networks:
+      - kafka-network
+    healthcheck:
+      test: wget --spider -q http://localhost:8123/ping
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  producer:
+    build:
+      context: .
+      dockerfile: Dockerfile.producer
+    depends_on:
+      kafka:
+        condition: service_healthy
+      clickhouse:
+        condition: service_healthy
+    environment:
+      KAFKA_BROKERS: kafka:29092
+      KAFKA_TOPIC: page_views
+      KAFKA_GROUP_ID: page_views_producer
+      PRODUCER_MODE: poisson
+      PRODUCER_EPS: 50
+      PRODUCER_BATCH_SIZE: 100
+      PRODUCER_BATCH_TIMEOUT: 5s
+      PRODUCER_PARTITION_STRATEGY: roundrobin
+      PRODUCER_RETRY_ATTEMPTS: 3
+      PRODUCER_RETRY_BACKOFF: 100ms
+      METRICS_PORT: 8080
+      METRICS_ENABLED: 'true'
+    ports:
+      - "8080:8080"
+    networks:
+      - kafka-network
+    command: ./producer-app producer
+
+  consumer:
+    build:
+      context: .
+      dockerfile: Dockerfile.consumer
+    depends_on:
+      kafka:
+        condition: service_healthy
+      clickhouse:
+        condition: service_healthy
+    environment:
+      KAFKA_BROKERS: kafka:29092
+      KAFKA_TOPIC: page_views
+      KAFKA_DLQ_TOPIC: page_views_dlq
+      KAFKA_GROUP_ID: page_views_consumer
+      CONSUMER_MODE: hybrid
+      CONSUMER_BATCH_SIZE: 100
+      CONSUMER_FLUSH_INTERVAL: 5s
+      CONSUMER_DELIVERY_SEMANTICS: at_least_once
+      CH_HOST: clickhouse
+      CH_PORT: 9000
+      CH_DATABASE: "default"
+      CH_USER: "default"
+      CH_PASSWORD: "secret"
+    networks:
+      - kafka-network
+    command: ./consumer-app consumer
+    restart: unless-stopped
+
+  prometheus:
+    image: prom/prometheus:latest
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml
+      - prometheus-data:/prometheus
+    command:
+      - '--config.file=/etc/prometheus/prometheus.yml'
+      - '--storage.tsdb.path=/prometheus'
+    networks:
+      - kafka-network
+    depends_on:
+      - producer
+
+  grafana:
+    image: grafana/grafana:latest
+    ports:
+      - "3000:3000"
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: admin
+      GF_SECURITY_ADMIN_USER: admin
+    volumes:
+      - grafana-data:/var/lib/grafana
+    networks:
+      - kafka-network
+    depends_on:
+      - prometheus
+
+volumes:
+  clickhouse-data:
+  prometheus-data:
+  grafana-data:
+
+networks:
+  kafka-network:
+    driver: bridge
+

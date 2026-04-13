@@ -1,0 +1,4 @@
+.idea
+*.http
+*.log
+/bin
